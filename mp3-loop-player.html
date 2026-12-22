@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MP3交互ループプレイヤー</title>
+<style>
+  :root{color-scheme:dark}
+  body{margin:0;background:#000;color:#f2f2f2;font-family:-apple-system,sans-serif}
+  main{max-width:600px;margin:auto;padding:20px}
+  h1{font-size:1.3rem}
+  input,button{font-size:1.05rem}
+  input[type=file]{width:100%;padding:14px 0}
+  input[type=range]{width:100%;height:44px;accent-color:#5ac8fa}
+  button{padding:14px;border:0;border-radius:10px;background:#2c2c2e;color:#fff;touch-action:manipulation}
+  .row{display:flex;gap:8px}.row button{flex:1}
+  #play{background:#5ac8fa;color:#000;font-weight:700}
+  li{padding:10px 4px;overflow-wrap:anywhere}
+  li.now{color:#5ac8fa;font-weight:700}
+  #log{height:130px;overflow:auto;border:1px solid #444;border-radius:8px;padding:8px;font-size:.8rem;white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main>
+  <h1>MP3交互ループプレイヤー</h1>
+  <input type="file" id="file" accept="audio/*,.mp3" multiple>
+  <ol id="list"></ol>
+  <div class="row">
+    <button id="play">再生</button>
+    <button id="next">次の曲</button>
+    <button id="clear">全部消す</button>
+  </div>
+  <p><button id="back">裏でも鳴らす（今の速度・音程で）</button></p>
+  <p>速度 <b id="speedText"></b></p>
+  <input type="range" id="speed" min="0.5" max="1.5" step="0.01" value="1">
+  <p>音程 <b id="pitchText"></b></p>
+  <input type="range" id="pitch" min="-12" max="12" step="1" value="0">
+  <p>リバーブ <b id="reverbText"></b></p>
+  <input type="range" id="reverb" min="0" max="100" step="1" value="0">
+  <button id="reset">元の音に戻す</button>
+  <p>状況ログ</p>
+  <div id="log"></div>
+</main>
+<script>
+(function(){
+  var $ = function(id){ return document.getElementById(id); };
+  var tracks = [], cur = 0, pos = 0, playing = false, loading = false;
+  var ctx, bus, wet, nextTime = 0, token = 0;
+  var backMode = false, bgStart = 0, bgDur = 0;
+  var G = 0.12, HOP = G / 2; // 音を短い粒に分けて重ねる
+
+  function log(m){
+    $('log').textContent += m + '\n';
+    $('log').scrollTop = $('log').scrollHeight;
+  }
+  window.onerror = function(m, s, line){ log('エラー: ' + m + '（' + line + '行目）'); };
+  log('準備OK。MP3を選んでください');
+
+  // 曲をブラウザに保存する
+  var db = new Promise(function(ok, ng){
+    var r = indexedDB.open('mp3loop-v3', 1);
+    r.onupgradeneeded = function(){ r.result.createObjectStore('t', {autoIncrement: true}); };
+    r.onsuccess = function(){ ok(r.result); };
+    r.onerror = function(){ ng(r.error); };
+  });
+  function store(work){
+    return db.then(function(d){
+      return new Promise(function(ok, ng){
+        var tx = d.transaction('t', 'readwrite'), r = work(tx.objectStore('t'));
+        tx.oncomplete = function(){ ok(r.result); };
+        tx.onabort = function(){ ng(tx.error); };
+      });
+    });
+  }
+
+  function unlock(){
+    if(!ctx){
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      // リバーブ用の残響を作る
+      var len = Math.floor(ctx.sampleRate * 2.5);
+      var ir = ctx.createBuffer(2, len, ctx.sampleRate);
+      for(var c = 0; c < 2; c++){
+        var d = ir.getChannelData(c);
+        for(var i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 3);
+      }
+      var conv = ctx.createConvolver();
+      conv.buffer = ir;
+      wet = ctx.createGain();
+      conv.connect(wet);
+      wet.connect(ctx.destination);
+      ctx.reverbIn = conv;
+      update();
+    }
+    ctx.resume();
+    if(navigator.audioSession) navigator.audioSession.type = 'playback';
+    var s = ctx.createBufferSource();
+    s.buffer = ctx.createBuffer(1, 1, ctx.sampleRate);
+    s.connect(ctx.destination);
+    s.start(0);
+  }
+
+  function render(){
+    $('list').textContent = '';
+    tracks.forEach(function(t, i){
+      var li = document.createElement('li');
+      li.textContent = t.file.name;
+      if(i === cur) li.className = 'now';
+      li.onclick = function(){ unlock(); select(i); play(); };
+      $('list').appendChild(li);
+    });
+    $('play').textContent = playing ? '一時停止' : '再生';
+  }
+
+  // 選んだ直後にファイルの中身を読み込んでおく
+  function readNow(file){
+    return new Promise(function(ok, ng){
+      var r = new FileReader();
+      r.onload = function(){ ok(r.result); };
+      r.onerror = function(){ ng(new Error('読み込み失敗 ' + (r.error ? r.error.name : ''))); };
+      r.readAsArrayBuffer(file);
+    });
+  }
+
+  // 音声への変換は1曲につき1回だけ
+  function load(t){
+    if(!t.decoded) t.decoded = t.data.then(function(ab){
+      return new Promise(function(ok, ng){
+        ctx.decodeAudioData(ab, function(b){ t.buffer = b; ok(b); },
+          function(){ ng(new Error('デコード失敗')); });
+      });
+    });
+    return t.decoded;
+  }
+
+  function halt(){
+    token++;
+    backMode = false;
+    loading = false;
+    bgDur = 0;
+    if(bus){ bus.disconnect(); bus = null; }
+  }
+
+  function play(){
+    if(!tracks.length) return log('先にMP3を選んでください');
+    halt();
+    var my = token, t = tracks[cur];
+    playing = loading = true;
+    render();
+    log('読み込み中: ' + t.file.name);
+    load(t).then(function(){
+      if(my !== token) return;
+      bus = ctx.createGain();
+      bus.connect(ctx.destination);
+      bus.connect(ctx.reverbIn);
+      nextTime = ctx.currentTime + 0.05;
+      loading = false;
+      log('再生: ' + t.file.name);
+    }).catch(function(e){
+      if(my !== token) return;
+      loading = playing = false;
+      log(e.message);
+      render();
+    });
+  }
+
+  function select(i){ cur = i; pos = 0; }
+
+  // 少し先の音の粒を予約し続ける
+  setInterval(function(){
+    if(!playing || loading || !bus) return;
+    var buf = tracks[cur].buffer;
+    if(nextTime < ctx.currentTime) nextTime = ctx.currentTime + 0.02;
+    while(nextTime < ctx.currentTime + 0.25){
+      if(pos >= buf.duration){
+        select((cur + 1) % tracks.length);
+        return play();
+      }
+      var src = ctx.createBufferSource(), g = ctx.createGain();
+      src.buffer = buf;
+      src.playbackRate.value = Math.pow(2, $('pitch').value / 12);
+      g.gain.setValueAtTime(0, nextTime);
+      g.gain.linearRampToValueAtTime(1, nextTime + HOP);
+      g.gain.linearRampToValueAtTime(0, nextTime + G);
+      src.connect(g);
+      g.connect(bus);
+      src.start(nextTime, pos);
+      src.stop(nextTime + G);
+      nextTime += HOP;
+      pos += HOP * Number($('speed').value);
+    }
+  }, 30);
+
+  function update(){
+    var p = Number($('pitch').value);
+    $('speedText').textContent = Number($('speed').value).toFixed(2) + '倍';
+    $('pitchText').textContent = (p > 0 ? '+' : '') + p + '半音';
+    $('reverbText').textContent = $('reverb').value + '%';
+    if(wet) wet.gain.value = $('reverb').value / 25;
+  }
+  $('speed').oninput = $('pitch').oninput = $('reverb').oninput = update;
+  update();
+
+  $('reset').onclick = function(){
+    $('speed').value = 1; $('pitch').value = 0; $('reverb').value = 0;
+    update();
+  };
+  $('file').onchange = function(){
+    var files = Array.from(this.files);
+    this.value = '';
+    files.forEach(function(f){
+      var t = {file: f, data: readNow(f)};
+      t.data.then(function(){ log('読み込み完了: ' + f.name); },
+        function(e){ log(f.name + ' ' + e.message); });
+      // 再生でデータが使えなくなる前にコピーして保存
+      t.data.then(function(ab){
+        var copy = ab.slice(0);
+        return store(function(s){ return s.add({name: f.name, data: copy}); });
+      }).then(function(){ log('保存しました: ' + f.name); },
+        function(){ log('保存できませんでした: ' + f.name); });
+      tracks.push(t);
+    });
+    log('選択されたファイル数: ' + files.length);
+    render();
+  };
+  $('play').onclick = function(){
+    unlock();
+    if(!playing) return play();
+    playing = false;
+    halt();
+    render();
+  };
+  $('next').onclick = function(){
+    if(!tracks.length) return;
+    unlock();
+    select((cur + 1) % tracks.length);
+    play();
+  };
+  // 速度と音程を反映した音を、先にまとめて作る（直接計算して速くする）
+  function convert(buf, speed, ratio, my){
+    if(speed === 1 && ratio === 1) return buf;
+    var hop = Math.round(HOP * buf.sampleRate), size = hop * 2;
+    var len = Math.ceil(buf.length / speed), max = buf.length - 1;
+    var out = ctx.createBuffer(2, len, buf.sampleRate);
+    var L = buf.getChannelData(0), R = buf.getChannelData(1);
+    var oL = out.getChannelData(0), oR = out.getChannelData(1);
+    var win = new Float32Array(size), start = 0, ch = new MessageChannel();
+    for(var j = 0; j < size; j++) win[j] = (j < hop ? j : size - j) / hop;
+    return new Promise(function(ok){
+      ch.port1.onmessage = function(){
+        if(my !== token) return ok(null);
+        var until = Date.now() + 30;
+        while(start < len && Date.now() < until){
+          var x = start * speed, n = Math.min(size, len - start);
+          for(var i = 0; i < n; i++, x += ratio){
+            var k = x | 0;
+            if(k >= max) break;
+            var f = x - k, w = win[i];
+            oL[start + i] += (L[k] + (L[k + 1] - L[k]) * f) * w;
+            oR[start + i] += (R[k] + (R[k + 1] - R[k]) * f) * w;
+          }
+          start += hop;
+        }
+        if(start < len) ch.port2.postMessage(0); else ok(out);
+      };
+      ch.port2.postMessage(0);
+    });
+  }
+  // 裏で再生中にスライダーを離したら作り直す
+  $('speed').onchange = $('pitch').onchange = function(){
+    if(backMode && playing) $('back').onclick();
+  };
+
+  // 全曲を1本につなげてループ（タイマーを使わない）
+  $('back').onclick = function(){
+    if(!tracks.length) return log('先にMP3を選んでください');
+    unlock();
+    if(backMode && playing) token++; else halt();
+    var my = token;
+    playing = loading = backMode = true;
+    render();
+    log('変換しています。音が出るまでこの画面で待ってください…');
+    Promise.all(tracks.map(load)).then(function(list){
+      if(my !== token) return;
+      var len = 0, ch = 2, at = 0;
+      list.forEach(function(b){ len += b.length; });
+      var all = ctx.createBuffer(ch, len, list[0].sampleRate);
+      list.forEach(function(b){
+        for(var c = 0; c < ch; c++) all.getChannelData(c).set(b.getChannelData(Math.min(c, b.numberOfChannels - 1)), at);
+        at += b.length;
+      });
+      return convert(all, Number($('speed').value), Math.pow(2, $('pitch').value / 12), my);
+    }).then(function(out){
+      if(!out || my !== token) return;
+      // 今の位置（全体の何割か）を引き継いで切り替える
+      var frac = (bus && bgDur) ? ((ctx.currentTime - bgStart) % bgDur) / bgDur : 0;
+      if(bus) bus.disconnect();
+      bus = ctx.createGain();
+      bus.connect(ctx.destination);
+      bus.connect(ctx.reverbIn);
+      var src = ctx.createBufferSource();
+      src.buffer = out;
+      src.loop = true;
+      src.connect(bus);
+      src.start(0, frac * out.duration);
+      bgDur = out.duration;
+      bgStart = ctx.currentTime - frac * bgDur;
+      log('つなげて再生中。他のサイトを開いて確かめてください');
+    }).catch(function(e){
+      if(my !== token) return;
+      halt();
+      playing = false;
+      log('変換エラー: ' + e.message);
+      render();
+    });
+  };
+  $('clear').onclick = function(){
+    playing = false;
+    halt();
+    tracks = [];
+    select(0);
+    render();
+    store(function(s){ return s.clear(); }).then(function(){ log('リストと保存した曲を消しました'); },
+      function(){ log('保存した曲を消せませんでした'); });
+  };
+
+  // 開いたら保存した曲を読み込む
+  store(function(s){ return s.getAll(); }).then(function(saved){
+    if(!saved.length) return;
+    tracks = saved.map(function(x){ return {file: {name: x.name}, data: Promise.resolve(x.data)}; }).concat(tracks);
+    render();
+    log('保存した曲: ' + saved.length + '曲');
+  }, function(){ log('保存した曲を読み込めませんでした'); });
+})();
+</script>
+</body>
+</html>
